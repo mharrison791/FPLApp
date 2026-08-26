@@ -4,6 +4,8 @@ A Streamlit app that takes a Fantasy Premier League team (entry) ID and
 shows trend and squad analysis for it: points/rank history, chip usage,
 transfer hits, and the current squad with per-player detail.
 """
+import re
+
 import altair as alt
 import pandas as pd
 import streamlit as st
@@ -50,6 +52,7 @@ def build_reference_frames():
     players = players[
         [
             "id",
+            "code",
             "web_name",
             "first_name",
             "second_name",
@@ -236,95 +239,181 @@ def get_top_manager_insights(gameweek: int, players_df: pd.DataFrame, sample_siz
     }
 
 
+def _compact_html(html: str) -> str:
+    """Collapse a multi-line, indented HTML literal to a single line.
+
+    st.markdown runs raw HTML through a CommonMark parser first: a blank line
+    followed by 4+ spaces of indentation is parsed as an *indented code block*
+    rather than continued raw HTML, which is exactly the shape Python's
+    triple-quoted, source-indented f-strings produce. Stripping every newline
+    (plus the indentation that follows it) removes any chance of that.
+    """
+    return re.sub(r"\n\s*", "", html.strip())
+
+
 TEAM_PALETTE = [
     "#c0392b", "#2980b9", "#27ae60", "#8e44ad", "#d35400", "#16a085",
     "#2c3e50", "#f39c12", "#7f8c8d", "#e74c3c", "#2ecc71", "#3498db",
     "#9b59b6", "#1abc9c", "#e67e22",
 ]
 
+PLAYER_PHOTO_URL = "https://resources.premierleague.com/premierleague/photos/players/110x140/p{code}.png"
+
+# Static SVG pitch markings (touchline, halfway line, center circle, penalty/six-yard boxes,
+# corner arcs) drawn in a fixed viewBox and stretched to fill the pitch container.
+PITCH_MARKINGS_SVG = """
+<svg viewBox="0 0 300 400" preserveAspectRatio="none"
+  style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none;">
+  <g fill="none" stroke="#ffffff" stroke-opacity="0.32" stroke-width="2">
+    <rect x="10" y="10" width="280" height="380" rx="4" />
+    <line x1="10" y1="200" x2="290" y2="200" />
+    <circle cx="150" cy="200" r="42" />
+    <rect x="70" y="10" width="160" height="62" />
+    <rect x="112" y="10" width="76" height="26" />
+    <path d="M 116 72 A 42 42 0 0 0 184 72" />
+    <rect x="70" y="328" width="160" height="62" />
+    <rect x="112" y="364" width="76" height="26" />
+    <path d="M 116 328 A 42 42 0 0 1 184 328" />
+    <path d="M 10 10 A 14 14 0 0 1 24 24" />
+    <path d="M 290 10 A 14 14 0 0 0 276 24" />
+    <path d="M 10 390 A 14 14 0 0 0 24 376" />
+    <path d="M 290 390 A 14 14 0 0 1 276 376" />
+  </g>
+  <circle cx="150" cy="200" r="2.5" fill="#ffffff" fill-opacity="0.32" />
+</svg>
+"""
+
+_FORMATION_STYLE_INJECTED_ONCE = """
+<style>
+@keyframes fplFadeIn { from { opacity:0; transform:translateY(6px); } to { opacity:1; transform:none; } }
+.fpl-card { animation: fplFadeIn .35s ease both; transition: transform .15s ease, box-shadow .15s ease; }
+.fpl-card:hover { transform: translateY(-4px) scale(1.035); z-index: 2; }
+.fpl-card-pitch:hover { box-shadow: 0 10px 24px rgba(0,0,0,0.5); }
+.fpl-card-bench:hover { box-shadow: 0 8px 18px rgba(0,0,0,0.22); }
+</style>
+"""
+
 
 def team_color(short: str) -> str:
     return TEAM_PALETTE[hash(short) % len(TEAM_PALETTE)]
 
 
-def points_color(pts) -> str:
+def points_color(pts, variant: str) -> str:
     try:
         pts = int(pts)
     except (TypeError, ValueError):
-        return "#555555"
+        return "#cbd5e1" if variant == "pitch" else "#555555"
     if pts >= 8:
-        return "#b8860b"
+        return "#fbbf24" if variant == "pitch" else "#b8860b"
     if pts >= 4:
-        return "#1e7e34"
+        return "#4ade80" if variant == "pitch" else "#1e7e34"
     if pts <= 0:
-        return "#888888"
-    return "#1b1b1b"
+        return "#94a3b8" if variant == "pitch" else "#888888"
+    return "#e2e8f0" if variant == "pitch" else "#1b1b1b"
 
 
-def player_card_html(row: pd.Series) -> str:
+def player_photo_html(row: pd.Series, size: int) -> str:
+    color = team_color(row["team_short"])
+    photo_url = PLAYER_PHOTO_URL.format(code=row["code"])
+    return f"""
+    <div style="position:relative;width:{size}px;height:{size}px;border-radius:50%;
+      background:{color};border:2px solid {color};box-shadow:0 3px 8px rgba(0,0,0,0.45);
+      overflow:hidden;flex-shrink:0;">
+      <img src="{photo_url}" loading="lazy" onerror="this.style.opacity='0'"
+        style="width:100%;height:100%;object-fit:cover;object-position:top center;" />
+      <div style="position:absolute;bottom:-1px;right:-1px;background:#0f172a;color:#fff;
+        font-size:8px;font-weight:800;letter-spacing:.02em;padding:1px 3px;border-radius:5px 0 4px 0;
+        line-height:1.4;">{row['team_short']}</div>
+    </div>
+    """
+
+
+def player_card_html(row: pd.Series, variant: str = "pitch") -> str:
     badge = ""
     if row["role"] == "C":
         badge = (
-            '<div style="position:absolute;top:-6px;right:-6px;width:18px;height:18px;'
-            'border-radius:50%;background:#f1c40f;color:#000;font-size:10px;font-weight:800;'
-            'display:flex;align-items:center;justify-content:center;border:1px solid #b8860b;">C</div>'
+            '<div style="position:absolute;top:-7px;right:-7px;width:19px;height:19px;'
+            'border-radius:50%;background:#fbbf24;color:#1b1b1b;font-size:10px;font-weight:800;'
+            'display:flex;align-items:center;justify-content:center;border:2px solid #78350f;'
+            'box-shadow:0 1px 4px rgba(0,0,0,0.5);">C</div>'
         )
     elif row["role"] == "VC":
         badge = (
-            '<div style="position:absolute;top:-6px;right:-6px;width:18px;height:18px;'
-            'border-radius:50%;background:#bdc3c7;color:#000;font-size:10px;font-weight:800;'
-            'display:flex;align-items:center;justify-content:center;border:1px solid #7f8c8d;">V</div>'
+            '<div style="position:absolute;top:-7px;right:-7px;width:19px;height:19px;'
+            'border-radius:50%;background:#e2e8f0;color:#1b1b1b;font-size:10px;font-weight:800;'
+            'display:flex;align-items:center;justify-content:center;border:2px solid #64748b;'
+            'box-shadow:0 1px 4px rgba(0,0,0,0.5);">V</div>'
         )
 
     multiplier = row["multiplier"]
     display_pts = row["event_points"] * multiplier if multiplier > 0 else row["event_points"]
-    multiplier_tag = f" (&times;{multiplier})" if multiplier > 1 else ""
+    multiplier_tag = f" &times;{multiplier}" if multiplier > 1 else ""
+
+    if variant == "pitch":
+        card_bg = "background:rgba(15,23,42,0.42);backdrop-filter:blur(7px);-webkit-backdrop-filter:blur(7px);"
+        border = "border:1px solid rgba(255,255,255,0.28);"
+        name_color = "#ffffff"
+        meta_color = "rgba(255,255,255,0.75)"
+        shadow = "box-shadow:0 6px 16px rgba(0,0,0,0.4);"
+        photo_size = 52
+    else:
+        card_bg = "background:#ffffff;"
+        border = "border:1px solid rgba(0,0,0,0.08);"
+        name_color = "#111111"
+        meta_color = "#666666"
+        shadow = "box-shadow:0 2px 6px rgba(0,0,0,0.15);"
+        photo_size = 40
 
     return f"""
-    <div style="position:relative;display:inline-flex;flex-direction:column;align-items:center;
-      background:#ffffffee;color:#111;border-radius:10px;padding:6px 10px;min-width:88px;
-      box-shadow:0 2px 5px rgba(0,0,0,0.35);margin:4px;">
+    <div class="fpl-card fpl-card-{variant}" style="position:relative;display:inline-flex;
+      flex-direction:column;align-items:center;{card_bg}{border}{shadow}
+      border-radius:14px;padding:8px 10px;min-width:92px;margin:5px;">
       {badge}
-      <div style="width:26px;height:26px;border-radius:50%;background:{team_color(row['team_short'])};
-        color:#fff;display:flex;align-items:center;justify-content:center;font-size:10px;
-        font-weight:700;margin-bottom:3px;">{row['team_short']}</div>
-      <div style="font-weight:600;font-size:12.5px;white-space:nowrap;max-width:110px;
-        overflow:hidden;text-overflow:ellipsis;">{row['web_name']}</div>
-      <div style="font-size:16px;font-weight:700;color:{points_color(display_pts)};">{display_pts} pts<span
-        style="font-size:10px;font-weight:600;color:#888;">{multiplier_tag}</span></div>
-      <div style="font-size:10.5px;color:#555;">{row['total_points']} tot &middot; {row['selected_by_percent']}% owned</div>
+      {player_photo_html(row, photo_size)}
+      <div style="font-weight:700;font-size:12.5px;white-space:nowrap;max-width:110px;
+        overflow:hidden;text-overflow:ellipsis;color:{name_color};margin-top:5px;">{row['web_name']}</div>
+      <div style="font-size:17px;font-weight:800;color:{points_color(display_pts, variant)};line-height:1.3;">{display_pts}<span
+        style="font-size:10px;font-weight:600;"> pts{multiplier_tag}</span></div>
+      <div style="font-size:10px;color:{meta_color};">{row['total_points']} tot &middot; {row['selected_by_percent']}% owned</div>
     </div>
     """
 
 
 def render_formation(starting_df: pd.DataFrame, bench_df: pd.DataFrame) -> str:
     rows_html = ""
-    for pos in ["GKP", "DEF", "MID", "FWD"]:
+    for pos in ["FWD", "MID", "DEF", "GKP"]:
         group = starting_df[starting_df["position"] == pos]
         if group.empty:
             continue
-        cards = "".join(player_card_html(r) for _, r in group.iterrows())
+        cards = "".join(player_card_html(r, "pitch") for _, r in group.iterrows())
         rows_html += (
-            '<div style="display:flex;justify-content:space-evenly;flex-wrap:wrap;'
-            f'margin:10px 0;">{cards}</div>'
+            '<div style="position:relative;display:flex;justify-content:space-evenly;'
+            f'flex-wrap:wrap;margin:14px 0;">{cards}</div>'
         )
 
     pitch_html = f"""
-    <div style="background:repeating-linear-gradient(180deg,#3d8b40,#3d8b40 40px,#468c49 40px,#468c49 80px);
-      border-radius:14px;padding:18px 10px;border:2px solid #2e5e30;">
-      {rows_html}
+    {_FORMATION_STYLE_INJECTED_ONCE}
+    <div style="position:relative;overflow:hidden;border-radius:16px;
+      background:
+        radial-gradient(ellipse at 50% -10%, rgba(255,255,255,0.10), transparent 55%),
+        repeating-linear-gradient(115deg, #1f7a35 0px, #1f7a35 38px, #1b6e30 38px, #1b6e30 76px);
+      box-shadow:inset 0 0 70px rgba(0,0,0,0.4), 0 8px 20px rgba(0,0,0,0.25);
+      border:1px solid #163f1f;padding:20px 10px;">
+      {PITCH_MARKINGS_SVG}
+      <div style="position:relative;">{rows_html}</div>
     </div>
     """
 
-    bench_cards = "".join(player_card_html(r) for _, r in bench_df.iterrows())
+    bench_cards = "".join(player_card_html(r, "bench") for _, r in bench_df.iterrows())
     bench_html = f"""
-    <div style="margin-top:14px;">
-      <div style="font-size:13px;font-weight:600;color:#666;margin-bottom:4px;">Bench</div>
-      <div style="display:flex;justify-content:flex-start;flex-wrap:wrap;background:#f2f2f2;
-        border-radius:12px;padding:10px;">{bench_cards}</div>
+    <div style="margin-top:16px;">
+      <div style="font-size:13px;font-weight:700;color:#666;margin-bottom:6px;
+        text-transform:uppercase;letter-spacing:.04em;">Bench</div>
+      <div style="display:flex;justify-content:flex-start;flex-wrap:wrap;background:#f4f5f7;
+        border-radius:14px;padding:12px;border:1px solid rgba(0,0,0,0.06);">{bench_cards}</div>
     </div>
     """
-    return pitch_html + bench_html
+    return _compact_html(pitch_html + bench_html)
 
 
 # --------------------------------------------------------------------------
